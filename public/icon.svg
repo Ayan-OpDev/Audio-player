@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="bgGlow" cx="50%" cy="50%" r="55%">
+      <stop offset="0%" stop-color="#0E2430" />
+      <stop offset="70%" stop-color="#090D14" />
+      <stop offset="100%" stop-color="#07090E" />
+    </radialGradient>
+    <linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22D3EE" />
+      <stop offset="100%" stop-color="#0891B2" />
+    </linearGradient>
+    <linearGradient id="barAccent" x1="238" y1="164" x2="238" y2="348" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#22D3EE" />
+    </linearGradient>
+  </defs>
+
+  <rect width="512" height="512" rx="108" fill="url(#bgGlow)" />
+  <rect x="6" y="6" width="500" height="500" rx="102" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="2" />
+
+  <!-- Outer harmonic calibration ring -->
+  <circle cx="256" cy="256" r="176" fill="none" stroke="rgba(34,211,238,0.22)" stroke-width="3" />
+  <circle cx="256" cy="256" r="142" fill="none" stroke="url(#ringGrad)" stroke-width="10" stroke-linecap="round" stroke-dasharray="140 24 220 24 140 24 240 24" />
+
+  <!-- Symmetric futuristic equalizer waveform bars -->
+  <g stroke-linecap="round">
+    <line x1="168" y1="230" x2="168" y2="282" stroke="#22D3EE" stroke-width="14" opacity="0.72" />
+    <line x1="202" y1="194" x2="202" y2="318" stroke="#22D3EE" stroke-width="16" opacity="0.92" />
+    <line x1="238" y1="164" x2="238" y2="348" stroke="url(#barAccent)" stroke-width="18" />
+    <line x1="274" y1="184" x2="274" y2="328" stroke="#22D3EE" stroke-width="18" />
+    <line x1="310" y1="210" x2="310" y2="302" stroke="#22D3EE" stroke-width="16" opacity="0.88" />
+    <line x1="344" y1="236" x2="344" y2="276" stroke="#22D3EE" stroke-width="14" opacity="0.68" />
+  </g>
+</svg>

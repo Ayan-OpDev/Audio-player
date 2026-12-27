@@ -1,0 +1,11 @@
+{
+  "appId": "com.aetheraudio.app",
+  "appName": "Aether Audio",
+  "webDir": "dist",
+  "backgroundColor": "#07090E",
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  }
+}

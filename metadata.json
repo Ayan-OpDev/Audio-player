@@ -1,0 +1,6 @@
+{
+  "name": "Aether Audio",
+  "description": "Ultra-efficient offline futuristic music player with 25 real-time audio mod overhauls, 10-band parametric equalizer, custom presets, and reactive visualizers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
