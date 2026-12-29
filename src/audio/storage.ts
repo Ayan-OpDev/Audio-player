@@ -1,9 +1,11 @@
 import { AudioTrack, EqPreset, RetuneMode, VisualizerSettings } from './types';
 
 const DB_NAME = 'aether-audio-offline-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const TRACK_STORE = 'tracks';
 const BLOB_STORE = 'blobs';
+const META_STORE = 'meta';
+const FOLDER_HANDLE_KEY = 'linked-music-folder';
 
 const STORAGE_KEYS = {
   customEq: 'aether.customEqPresets.v1',
@@ -33,6 +35,9 @@ function openDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(BLOB_STORE)) {
         db.createObjectStore(BLOB_STORE);
+      }
+      if (!db.objectStoreNames.contains(META_STORE)) {
+        db.createObjectStore(META_STORE);
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -131,6 +136,62 @@ export async function clearLocalTracks(): Promise<void> {
       reject(tx.error ?? new Error('Failed to clear tracks'));
     };
   });
+}
+
+export async function saveDirectoryHandle(handle: FileSystemDirectoryHandle): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(META_STORE, 'readwrite');
+    tx.objectStore(META_STORE).put(handle, FOLDER_HANDLE_KEY);
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error ?? new Error('Failed to save folder reference'));
+    };
+  });
+}
+
+export async function loadDirectoryHandle(): Promise<FileSystemDirectoryHandle | null> {
+  try {
+    const db = await openDb();
+    return new Promise((resolve) => {
+      const tx = db.transaction(META_STORE, 'readonly');
+      const req = tx.objectStore(META_STORE).get(FOLDER_HANDLE_KEY);
+      req.onsuccess = () => {
+        db.close();
+        resolve((req.result as FileSystemDirectoryHandle) ?? null);
+      };
+      req.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function clearDirectoryHandle(): Promise<void> {
+  try {
+    const db = await openDb();
+    return new Promise((resolve) => {
+      const tx = db.transaction(META_STORE, 'readwrite');
+      tx.objectStore(META_STORE).delete(FOLDER_HANDLE_KEY);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    });
+  } catch {
+    // ignore
+  }
 }
 
 function safeReadJson<T>(key: string, fallback: T): T {

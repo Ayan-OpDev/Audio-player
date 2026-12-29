@@ -1,9 +1,10 @@
-import { Play, Sliders, Sparkles, Upload, Zap } from 'lucide-react';
+import { FolderOpen, Play, RefreshCw, Sliders, Sparkles, Zap } from 'lucide-react';
 import { AetherAudioEngine } from '../audio/audioEngine';
 import { AUDIO_MODS, formatTime } from '../audio/presets';
 import {
   AudioModPreset,
   AudioTrack,
+  LinkedFolderInfo,
   VisualizerMode,
   VisualizerSettings,
 } from '../audio/types';
@@ -23,7 +24,9 @@ interface StageViewProps {
   onTogglePlay: () => void;
   onOpenMods: () => void;
   onOpenEq: () => void;
-  onImportFiles: () => void;
+  onSelectFolder: () => void;
+  linkedFolder: LinkedFolderInfo | null;
+  onReconnectFolder: () => void;
 }
 
 const VIS_MODES: Array<{ id: VisualizerMode; label: string }> = [
@@ -58,7 +61,9 @@ export function StageView({
   onTogglePlay,
   onOpenMods,
   onOpenEq,
-  onImportFiles,
+  onSelectFolder,
+  linkedFolder,
+  onReconnectFolder,
 }: StageViewProps) {
   const featuredMods = FEATURED_MOD_IDS.map((id) =>
     id === 'normal'
@@ -256,20 +261,35 @@ export function StageView({
         className="shrink-0 lg:shrink border-t lg:border-t-0 lg:border-l border-white/8 bg-[#0B0E15] flex flex-col min-h-0 lg:h-full"
       >
         <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-white/8 shrink-0">
-          <div>
+          <div className="min-w-0">
             <h2 className="font-display text-sm font-semibold text-slate-100">Queue</h2>
-            <p className="text-[11px] text-slate-500 font-mono-tabular">
-              {tracks.length} offline tracks
+            <p className="text-[11px] text-slate-500 font-mono-tabular truncate">
+              {linkedFolder
+                ? linkedFolder.needsPermission
+                  ? `${linkedFolder.name} · Reconnect needed`
+                  : `${linkedFolder.name} · ${tracks.length} tracks`
+                : `${tracks.length} offline tracks`}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onImportFiles}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-white/6 hover:bg-white/10 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Upload className="w-3.5 h-3.5" />
-            Add Files
-          </button>
+          {linkedFolder?.needsPermission ? (
+            <button
+              type="button"
+              onClick={onReconnectFolder}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#07090E] bg-cyan-400 hover:bg-cyan-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Reconnect
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onSelectFolder}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-white/6 hover:bg-white/10 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              Select Folder
+            </button>
+          )}
         </div>
 
         <div className="flex-1 overflow-y-auto divide-y divide-white/6">
@@ -300,7 +320,9 @@ export function StageView({
                     {track.title}
                   </div>
                   <div className="text-[11px] text-slate-500 truncate mt-0.5">
-                    {track.artist} · {track.formatLabel}
+                    {track.artist}
+                    {track.subfolder ? ` · ${track.subfolder}` : ''}
+                    {` · ${track.formatLabel}`}
                   </div>
                 </div>
                 <span className="font-mono-tabular text-[11px] text-slate-500 shrink-0">

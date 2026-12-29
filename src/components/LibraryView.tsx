@@ -1,7 +1,16 @@
 import { useMemo, useState } from 'react';
-import { HardDrive, Music, Play, Search, Trash2, Upload } from 'lucide-react';
+import {
+  FolderOpen,
+  HardDrive,
+  Music,
+  Play,
+  RefreshCw,
+  Search,
+  Trash2,
+  Unlink,
+} from 'lucide-react';
 import { filterTracks, formatBytes, formatTime } from '../audio/presets';
-import { AudioTrack, EngineTelemetry } from '../audio/types';
+import { AudioTrack, EngineTelemetry, LinkedFolderInfo } from '../audio/types';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface LibraryViewProps {
@@ -10,10 +19,13 @@ interface LibraryViewProps {
   isPlaying: boolean;
   telemetry: EngineTelemetry;
   ecoMode: boolean;
+  linkedFolder: LinkedFolderInfo | null;
+  isScanningFolder: boolean;
   onSelectTrack: (trackId: string, autoPlay?: boolean) => void;
-  onImportFiles: () => void;
+  onSelectFolder: () => void;
+  onRescanOrReconnectFolder: () => void;
+  onDisconnectFolder: () => void;
   onRemoveTrack: (trackId: string) => void;
-  onClearLocalTracks: () => void;
   onToggleEcoMode: () => void;
 }
 
@@ -23,17 +35,24 @@ export function LibraryView({
   isPlaying,
   telemetry,
   ecoMode,
+  linkedFolder,
+  isScanningFolder,
   onSelectTrack,
-  onImportFiles,
+  onSelectFolder,
+  onRescanOrReconnectFolder,
+  onDisconnectFolder,
   onRemoveTrack,
-  onClearLocalTracks,
   onToggleEcoMode,
 }: LibraryViewProps) {
   const [query, setQuery] = useState('');
   const filtered = useMemo(() => filterTracks(tracks, query), [tracks, query]);
 
-  const localTracks = tracks.filter((t) => t.source === 'local');
-  const totalLocalBytes = localTracks.reduce((acc, t) => acc + t.sizeBytes, 0);
+  const folderTracks = tracks.filter((t) => t.source === 'folder');
+  const legacyLocalTracks = tracks.filter((t) => t.source === 'local');
+  const builtinCount = tracks.length - folderTracks.length - legacyLocalTracks.length;
+  const legacyLocalBytes = legacyLocalTracks.reduce((acc, t) => acc + t.sizeBytes, 0);
+  const folderBytes = folderTracks.reduce((acc, t) => acc + t.sizeBytes, 0);
+  const storageDisplayBytes = linkedFolder ? folderBytes : legacyLocalBytes;
 
   return (
     <div className="h-full overflow-y-auto px-4 sm:px-6 lg:px-8 py-6">
@@ -44,30 +63,86 @@ export function LibraryView({
               Offline Library
             </h1>
             <p className="text-sm text-slate-400 mt-1">
-              Import MP3, WAV, FLAC, OGG, M4A, or AAC files. Stored locally in IndexedDB and streamed with minimal RAM.
+              Select a local music folder to stream MP3, WAV, FLAC, OGG, M4A, or AAC directly from disk with zero duplicate storage.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <PWAInstallButton />
-            {localTracks.length > 0 && (
-              <button
-                type="button"
-                onClick={onClearLocalTracks}
-                className="px-3 py-2 text-xs font-medium text-slate-300 hover:text-rose-400 bg-white/5 hover:bg-rose-500/10 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Clear Imported
-              </button>
-            )}
             <button
               type="button"
-              onClick={onImportFiles}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-cyan-400 text-[#07090E] hover:bg-cyan-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={onSelectFolder}
+              disabled={isScanningFolder}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-cyan-400 text-[#07090E] hover:bg-cyan-300 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Upload className="w-3.5 h-3.5" />
-              Import Audio Files
+              <FolderOpen className="w-3.5 h-3.5" />
+              {isScanningFolder
+                ? 'Scanning…'
+                : linkedFolder
+                  ? 'Change Folder'
+                  : 'Select Music Folder'}
             </button>
           </div>
         </div>
+
+        {/* Linked music folder control strip */}
+        {linkedFolder && (
+          <section
+            aria-label="Linked music folder"
+            className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 px-4 py-3.5 rounded-lg bg-[#0E121A] border border-white/10"
+          >
+            <div className="flex items-start gap-3 min-w-0">
+              <FolderOpen className="w-5 h-5 text-cyan-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <div className="font-display text-sm font-semibold text-slate-100 truncate">
+                  {linkedFolder.name}
+                </div>
+                <div className="text-xs text-slate-400 mt-0.5 font-mono-tabular">
+                  {linkedFolder.needsPermission
+                    ? 'Access paused after reload — reconnect to resume disk streaming'
+                    : `${linkedFolder.trackCount} ${linkedFolder.trackCount === 1 ? 'track' : 'tracks'} · ${formatBytes(linkedFolder.totalBytes)} · ${
+                        linkedFolder.mode === 'persistent'
+                          ? 'Zero-copy persistent link'
+                          : 'Active session folder'
+                      }`}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {linkedFolder.needsPermission ? (
+                <button
+                  type="button"
+                  onClick={onRescanOrReconnectFolder}
+                  disabled={isScanningFolder}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-cyan-400 text-[#07090E] hover:bg-cyan-300 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Reconnect Folder
+                </button>
+              ) : (
+                linkedFolder.mode === 'persistent' && (
+                  <button
+                    type="button"
+                    onClick={onRescanOrReconnectFolder}
+                    disabled={isScanningFolder}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 bg-white/6 hover:bg-white/10 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Rescan
+                  </button>
+                )
+              )}
+              <button
+                type="button"
+                onClick={onDisconnectFolder}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-rose-400 bg-white/5 hover:bg-rose-500/10 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Unlink className="w-3.5 h-3.5" />
+                Disconnect
+              </button>
+            </div>
+          </section>
+        )}
 
         {/* Genuine RAM & Process Efficiency summary strip */}
         <section
@@ -89,10 +164,14 @@ export function LibraryView({
           <div className="bg-[#0E121A] border border-white/8 rounded-lg p-4">
             <div className="text-xs text-slate-400">Offline Storage</div>
             <div className="font-display text-lg font-semibold text-slate-100 mt-1 font-mono-tabular">
-              {formatBytes(totalLocalBytes)}
+              {formatBytes(storageDisplayBytes)}
             </div>
             <div className="text-[11px] text-slate-500 mt-0.5">
-              {localTracks.length} imported · {tracks.length - localTracks.length} built-in
+              {linkedFolder
+                ? linkedFolder.needsPermission
+                  ? 'Reconnect folder to scan'
+                  : `Zero-copy · ${folderTracks.length} in folder`
+                : `${legacyLocalTracks.length} saved · ${builtinCount} built-in`}
             </div>
           </div>
 
@@ -106,16 +185,16 @@ export function LibraryView({
             </div>
           </div>
 
-          <div className="bg-[#0E121A] border border-white/8 rounded-lg p-4 flex flex-col justify-between">
-            <div className="flex items-center justify-between gap-2">
-              <div className="text-xs text-slate-400">Process Mode</div>
+          <div className="bg-[#0E121A] border border-white/8 rounded-lg p-4 flex flex-col justify-between min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+              <div className="text-xs text-slate-400 whitespace-nowrap">Process Mode</div>
               {telemetry.jsHeapMB !== null && (
-                <span className="font-mono-tabular text-[11px] text-slate-500">
+                <span className="font-mono-tabular text-[11px] text-slate-500 whitespace-nowrap">
                   {telemetry.jsHeapMB} MB heap
                 </span>
               )}
             </div>
-            <div className="flex items-center justify-between gap-2 mt-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 mt-2">
               <span className="font-display text-lg font-semibold text-slate-100">
                 {ecoMode ? 'Eco' : 'Standard'}
               </span>
@@ -123,7 +202,7 @@ export function LibraryView({
                 type="button"
                 onClick={onToggleEcoMode}
                 aria-pressed={ecoMode}
-                className={`px-2.5 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap cursor-pointer ${
+                className={`px-2.5 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   ecoMode
                     ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-300'
                     : 'bg-white/5 border-white/10 text-slate-300 hover:text-white'
@@ -138,15 +217,18 @@ export function LibraryView({
         {/* Dropzone banner */}
         <button
           type="button"
-          onClick={onImportFiles}
-          className="w-full py-7 px-4 rounded-lg border border-dashed border-white/16 hover:border-cyan-400/60 bg-[#0E121A]/60 hover:bg-[#0E121A] transition-colors flex flex-col items-center justify-center gap-2 text-center cursor-pointer"
+          onClick={onSelectFolder}
+          disabled={isScanningFolder}
+          className="w-full py-7 px-4 rounded-lg border border-dashed border-white/16 hover:border-cyan-400/60 bg-[#0E121A]/60 hover:bg-[#0E121A] disabled:opacity-60 transition-colors flex flex-col items-center justify-center gap-2 text-center cursor-pointer"
         >
           <HardDrive className="w-5 h-5 text-cyan-400" />
           <div className="text-sm font-medium text-slate-200">
-            Drop audio files anywhere or click to browse local storage
+            {isScanningFolder
+              ? 'Scanning music folder…'
+              : 'Click to select a music folder or drop files here'}
           </div>
           <div className="text-xs text-slate-500">
-            Files stay 100% on your device — no cloud uploads, zero network required.
+            Subfolders are scanned automatically. Tracks stream straight from disk — zero cloud uploads, zero copied blobs.
           </div>
         </button>
 
@@ -178,6 +260,7 @@ export function LibraryView({
               <div className="divide-y divide-white/6">
                 {filtered.map((track, idx) => {
                   const isCurrent = track.id === currentTrackId;
+                  const canRemove = track.source === 'folder' || track.source === 'local';
                   return (
                     <div
                       key={track.id}
@@ -207,14 +290,22 @@ export function LibraryView({
                           </div>
                           <div className="flex items-center gap-1.5 text-xs text-slate-400 truncate mt-0.5">
                             <span className="truncate">{track.artist}</span>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-mono-tabular text-slate-500">
-                              {track.formatLabel}
-                            </span>
-                            {track.source === 'local' && track.sizeBytes > 0 && (
+                            {track.subfolder && (
                               <>
                                 <span aria-hidden="true">·</span>
-                                <span className="font-mono-tabular text-slate-500">
+                                <span className="truncate text-slate-500">
+                                  {track.subfolder}
+                                </span>
+                              </>
+                            )}
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono-tabular text-slate-500 shrink-0">
+                              {track.formatLabel}
+                            </span>
+                            {canRemove && track.sizeBytes > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono-tabular text-slate-500 shrink-0">
                                   {formatBytes(track.sizeBytes)}
                                 </span>
                               </>
@@ -227,7 +318,7 @@ export function LibraryView({
                         <span className="font-mono-tabular text-xs text-slate-400">
                           {formatTime(track.duration)}
                         </span>
-                        {track.source === 'local' ? (
+                        {canRemove ? (
                           <button
                             type="button"
                             onClick={() => onRemoveTrack(track.id)}

@@ -84,12 +84,24 @@ export interface AudioTrack {
   duration: number;
   sizeBytes: number;
   mimeType: string;
-  source: 'builtin' | 'local';
+  source: 'builtin' | 'local' | 'folder';
   addedAt: number;
   /** Optional built-in synth recipe id */
   builtinKey?: 'midnight' | 'velvet' | 'horizon';
   /** Format label e.g. FLAC, MP3, WAV, SYNTH */
   formatLabel: string;
+  /** Optional subfolder path inside selected music folder */
+  subfolder?: string;
+}
+
+export interface LinkedFolderInfo {
+  name: string;
+  trackCount: number;
+  totalBytes: number;
+  /** persistent = FileSystemDirectoryHandle in IndexedDB, session = webkitdirectory FileList */
+  mode: 'persistent' | 'session';
+  /** True when persisted handle needs one click to re-grant read permission after reload */
+  needsPermission: boolean;
 }
 
 export interface VisualizerSettings {

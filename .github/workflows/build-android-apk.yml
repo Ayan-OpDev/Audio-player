@@ -2,10 +2,26 @@ name: Build Android APK
 
 on:
   workflow_dispatch:
+    inputs:
+      capacitor_major:
+        description: 'Capacitor major version to use'
+        required: false
+        default: '8'
+        type: choice
+        options:
+          - '8'
+          - '7'
   push:
     branches:
       - main
       - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-apk:
@@ -13,6 +29,7 @@ jobs:
 
     env:
       CI: true
+      CAPACITOR_MAJOR: ${{ inputs.capacitor_major || '8' }}
 
     steps:
       - name: Checkout repository
@@ -30,39 +47,116 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Verify pre-installed Android SDK
+      - name: Configure Android SDK
+        shell: bash
         run: |
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          echo "Using Android SDK at: $SDK_DIR"
           if [ ! -d "$SDK_DIR" ]; then
             echo "ERROR: Android SDK directory not found at $SDK_DIR"
             exit 1
           fi
           echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+
+          SDKMANAGER=""
           if [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
-            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+            SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          elif [ -x "$SDK_DIR/tools/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_DIR/tools/bin/sdkmanager"
           fi
+          if [ -n "$SDKMANAGER" ]; then
+            echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+            set +o pipefail
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+            set -o pipefail
+          fi
+          echo "Using Android SDK at: $SDK_DIR"
 
       - name: Install dependencies and build web app
+        shell: bash
         run: |
           npm install --legacy-peer-deps --no-audit --no-fund
           npm run build
+          if [ ! -d "dist" ] || [ ! -f "dist/index.html" ]; then
+            echo "ERROR: Web build did not produce dist/index.html"
+            exit 1
+          fi
 
-      - name: Add and sync Capacitor Android project
+      - name: Prepare Capacitor Android project
+        shell: bash
         run: |
-          npm install --no-save --legacy-peer-deps --no-audit --no-fund @capacitor/core @capacitor/cli @capacitor/android
+          npm install --legacy-peer-deps --no-audit --no-fund \
+            "@capacitor/core@${CAPACITOR_MAJOR}" \
+            "@capacitor/cli@${CAPACITOR_MAJOR}" \
+            "@capacitor/android@${CAPACITOR_MAJOR}"
+
           if [ ! -d "android" ]; then
             npx cap add android
           fi
+
+          # Ensure AndroidManifest.xml allows reading local audio files/folders
+          node -e '
+            const fs = require("fs");
+            const p = "android/app/src/main/AndroidManifest.xml";
+            if (!fs.existsSync(p)) process.exit(0);
+            let xml = fs.readFileSync(p, "utf8");
+            const perms = [
+              `<uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />`,
+              `<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />`
+            ];
+            const missing = perms.filter((tag) => {
+              const name = tag.match(/android:name="([^"]+)"/)[1];
+              return !xml.includes(name);
+            });
+            if (missing.length > 0) {
+              xml = xml.replace(/<application\b/, missing.join("\n    ") + "\n\n    <application");
+              fs.writeFileSync(p, xml, "utf8");
+              console.log("Added audio permissions to AndroidManifest.xml");
+            }
+          '
+
           npx cap sync android
-          echo "sdk.dir=$ANDROID_HOME" > android/local.properties
+          printf "sdk.dir=%s\n" "$ANDROID_HOME" > android/local.properties
+
+      - name: Ensure required Android SDK platform is installed
+        shell: bash
+        run: |
+          if [ -f "android/variables.gradle" ] && [ -n "${SDKMANAGER:-}" ]; then
+            COMPILE_SDK=$(grep -Eo "compileSdkVersion[[:space:]]*=[[:space:]]*[0-9]+" android/variables.gradle | grep -Eo "[0-9]+" | head -n1 || true)
+            if [ -n "$COMPILE_SDK" ]; then
+              echo "Detected compileSdkVersion=$COMPILE_SDK"
+              if [ ! -d "$ANDROID_HOME/platforms/android-${COMPILE_SDK}" ]; then
+                echo "Installing platforms;android-${COMPILE_SDK}..."
+                set +o pipefail
+                yes | "$SDKMANAGER" "platforms;android-${COMPILE_SDK}" "platform-tools"
+                set -o pipefail
+              fi
+            fi
+          fi
 
       - name: Build Debug APK
         working-directory: android
+        shell: bash
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Verify APK output
+        shell: bash
+        run: |
+          APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "ERROR: APK not found at $APK_PATH"
+            exit 1
+          fi
+          APK_SIZE=$(du -h "$APK_PATH" | cut -f1)
+          echo "Built APK: $APK_PATH ($APK_SIZE)"
+          {
+            echo "### Aether Audio Android APK"
+            echo "- **Capacitor**: v${CAPACITOR_MAJOR}"
+            echo "- **Artifact**: \`AetherAudio-debug-apk\`"
+            echo "- **Size**: ${APK_SIZE}"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload downloadable APK artifact
         uses: actions/upload-artifact@v5

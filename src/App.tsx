@@ -4,24 +4,30 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Upload } from 'lucide-react';
+import { FolderOpen } from 'lucide-react';
 import { AetherAudioEngine } from './audio/audioEngine';
 import { synthesizeDemoTrackBlob } from './audio/demoSynth';
+import {
+  ScannedFolderEntry,
+  hasDirectoryPickerSupport,
+  scanDirectoryHandle,
+  scanFileListAsFolder,
+} from './audio/folderScanner';
 import {
   ALL_MODS_BY_ID,
   BUILTIN_DEMO_TRACKS,
   NORMAL_MOD,
   clampEqGain,
   computeModEffectiveRate,
-  extractTrackMetadataFromFilename,
 } from './audio/presets';
 import {
-  clearLocalTracks,
+  clearDirectoryHandle,
   deleteLocalTrack,
+  loadDirectoryHandle,
   loadLocalTracks,
   loadPreferences,
   loadTrackBlob,
-  saveLocalTrack,
+  saveDirectoryHandle,
   savePreferences,
 } from './audio/storage';
 import {
@@ -29,6 +35,7 @@ import {
   AudioTrack,
   EngineTelemetry,
   EqPreset,
+  LinkedFolderInfo,
   RepeatMode,
   RetuneMode,
   VisualizerMode,
@@ -90,11 +97,16 @@ export default function App() {
   const [telemetry, setTelemetry] = useState<EngineTelemetry>(INITIAL_TELEMETRY);
   const [notice, setNotice] = useState<string | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [linkedFolder, setLinkedFolder] = useState<LinkedFolderInfo | null>(null);
+  const [isScanningFolder, setIsScanningFolder] = useState(false);
   const isOnline = useOnlineStatus();
 
   const engineRef = useRef<AetherAudioEngine | null>(null);
   const loadedTrackIdRef = useRef<string | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const dirHandleRef = useRef<FileSystemDirectoryHandle | null>(null);
+  // Zero-copy lookup map storing lightweight File or FileSystemFileHandle refs (no Blob copies in RAM!)
+  const folderSourcesRef = useRef<Map<string, ScannedFolderEntry>>(new Map());
   const noticeTimerRef = useRef<number | null>(null);
 
   // Refs to read latest playlist state inside engine callbacks without recreating engine
@@ -137,10 +149,23 @@ export default function App() {
     [activeMod, modIntensity, rateOverride, retuneMode]
   );
 
-  // Resolve blob for a track (lazy client-side synth for built-ins, IndexedDB for local imports)
+  // Resolve audio source on demand (lazy synth for built-ins, zero-copy disk read for folder tracks, IndexedDB for legacy local tracks)
   const resolveTrackBlob = useCallback(async (track: AudioTrack): Promise<Blob | null> => {
     if (track.source === 'builtin' && track.builtinKey) {
       return synthesizeDemoTrackBlob(track.builtinKey);
+    }
+    if (track.source === 'folder') {
+      const entry = folderSourcesRef.current.get(track.id);
+      if (!entry) return null;
+      if (entry.file) return entry.file;
+      if (entry.handle) {
+        try {
+          return await entry.handle.getFile();
+        } catch {
+          return null;
+        }
+      }
+      return null;
     }
     return loadTrackBlob(track.id);
   }, []);
@@ -235,12 +260,55 @@ export default function App() {
     engine.setEcoMode(initialPrefs.visualizer.ecoMode);
     engineRef.current = engine;
 
-    // Load previously imported offline tracks from IndexedDB
-    void loadLocalTracks().then((saved) => {
-      if (saved.length > 0) {
-        setTracks([...BUILTIN_DEMO_TRACKS, ...saved]);
+    // Load any legacy saved tracks and persisted music folder reference
+    void (async () => {
+      const savedLocal = await loadLocalTracks();
+      const savedHandle = await loadDirectoryHandle();
+
+      if (savedHandle) {
+        dirHandleRef.current = savedHandle;
+        try {
+          const permApi = savedHandle as unknown as {
+            queryPermission?: (opts: { mode: 'read' }) => Promise<PermissionState>;
+          };
+          const perm = permApi.queryPermission
+            ? await permApi.queryPermission({ mode: 'read' })
+            : 'prompt';
+          if (perm === 'granted') {
+            const { entries, totalBytes } = await scanDirectoryHandle(savedHandle);
+            const map = new Map<string, ScannedFolderEntry>();
+            for (const entry of entries) map.set(entry.track.id, entry);
+            folderSourcesRef.current = map;
+            const folderTracks = entries.map((e) => e.track);
+            setTracks([...folderTracks, ...savedLocal, ...BUILTIN_DEMO_TRACKS]);
+            setLinkedFolder({
+              name: savedHandle.name,
+              trackCount: folderTracks.length,
+              totalBytes,
+              mode: 'persistent',
+              needsPermission: false,
+            });
+            return;
+          }
+          // Saved handle exists but needs a user gesture to re-grant read access
+          setLinkedFolder({
+            name: savedHandle.name,
+            trackCount: 0,
+            totalBytes: 0,
+            mode: 'persistent',
+            needsPermission: true,
+          });
+        } catch {
+          // Handle invalidated or removed from disk
+          await clearDirectoryHandle();
+          dirHandleRef.current = null;
+        }
       }
-    });
+
+      if (savedLocal.length > 0) {
+        setTracks([...savedLocal, ...BUILTIN_DEMO_TRACKS]);
+      }
+    })();
 
     return () => {
       engine.dispose();
@@ -320,58 +388,145 @@ export default function App() {
     [isPlaying, loadAndOptionallyPlay]
   );
 
-  // Import local offline audio files into IndexedDB
-  const handleFilesSelected = useCallback(
-    async (fileList: FileList | null) => {
-      if (!fileList || fileList.length === 0) return;
-      const files = Array.from(fileList).filter(
-        (f) => f.type.startsWith('audio/') || /\.(mp3|wav|flac|ogg|m4a|aac|webm|opus)$/i.test(f.name)
-      );
-      if (files.length === 0) {
-        showNotice('Please choose supported audio files (MP3, WAV, FLAC, OGG, M4A, AAC).');
+  // Apply scanned folder entries cleanly (zero-copy — replaces previous folder tracks while keeping built-ins & any legacy tracks)
+  const applyScannedFolder = useCallback(
+    (
+      folderName: string,
+      entries: ScannedFolderEntry[],
+      totalBytes: number,
+      mode: 'persistent' | 'session',
+      autoStart: boolean
+    ) => {
+      const map = new Map<string, ScannedFolderEntry>();
+      for (const e of entries) map.set(e.track.id, e);
+      folderSourcesRef.current = map;
+
+      const folderTracks = entries.map((e) => e.track);
+      setTracks((prev) => {
+        const legacyLocal = prev.filter((t) => t.source === 'local');
+        return [...folderTracks, ...legacyLocal, ...BUILTIN_DEMO_TRACKS];
+      });
+      setLinkedFolder({
+        name: folderName,
+        trackCount: folderTracks.length,
+        totalBytes,
+        mode,
+        needsPermission: false,
+      });
+
+      if (folderTracks.length === 0) {
+        showNotice(`No supported audio files found in "${folderName}".`);
         return;
       }
 
-      const added: AudioTrack[] = [];
-      for (const file of files) {
-        const meta = extractTrackMetadataFromFilename(file.name);
-        const track: AudioTrack = {
-          id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-          title: meta.title,
-          artist: meta.artist,
-          duration: 0,
-          sizeBytes: file.size,
-          mimeType: file.type || 'audio/mpeg',
-          source: 'local',
-          addedAt: Date.now(),
-          formatLabel: meta.formatLabel,
-        };
-        try {
-          await saveLocalTrack(track, file);
-          added.push(track);
-        } catch {
-          showNotice(`Could not save "${file.name}" to offline storage.`);
-        }
-      }
-
-      if (added.length > 0) {
-        setTracks((prev) => [...prev, ...added]);
-        showNotice(
-          `Imported ${added.length} ${added.length === 1 ? 'track' : 'tracks'} for offline playback.`
-        );
-        // Immediately load & play the first newly imported track
-        const firstNew = added[0];
+      showNotice(
+        `Loaded ${folderTracks.length} ${folderTracks.length === 1 ? 'track' : 'tracks'} from "${folderName}".`
+      );
+      if (autoStart) {
+        const first = folderTracks[0];
         setTimeout(() => {
-          void loadAndOptionallyPlay(firstNew.id, true);
+          void loadAndOptionallyPlay(first.id, true);
         }, 40);
       }
     },
     [loadAndOptionallyPlay, showNotice]
   );
 
+  // Primary action: Select a music folder via File System Access API (persistent, zero-copy)
+  // Falls back gracefully to native <input webkitdirectory> on Safari/Firefox/WebViews/iframes.
+  const handleSelectFolder = useCallback(async () => {
+    if (hasDirectoryPickerSupport()) {
+      try {
+        const picker = (window as unknown as {
+          showDirectoryPicker: (opts?: { mode?: 'read' }) => Promise<FileSystemDirectoryHandle>;
+        }).showDirectoryPicker;
+        const handle = await picker({ mode: 'read' });
+        setIsScanningFolder(true);
+        dirHandleRef.current = handle;
+        await saveDirectoryHandle(handle);
+        const { entries, totalBytes } = await scanDirectoryHandle(handle);
+        applyScannedFolder(handle.name, entries, totalBytes, 'persistent', true);
+        setIsScanningFolder(false);
+        return;
+      } catch (err) {
+        setIsScanningFolder(false);
+        const name = (err as { name?: string })?.name;
+        if (name === 'AbortError') return; // User canceled dialog
+        // If blocked by iframe/sandbox SecurityError, seamlessly fall back to webkitdirectory input
+      }
+    }
+    folderInputRef.current?.click();
+  }, [applyScannedFolder]);
+
+  // Fallback <input webkitdirectory> handler (also used for drag-and-drop)
+  const handleFolderInputFiles = useCallback(
+    (fileList: FileList | null) => {
+      if (!fileList || fileList.length === 0) return;
+      setIsScanningFolder(true);
+      const { folderName, entries, totalBytes } = scanFileListAsFolder(fileList);
+      setIsScanningFolder(false);
+      if (entries.length === 0) {
+        showNotice('No supported audio files found in that folder.');
+        return;
+      }
+      dirHandleRef.current = null;
+      void clearDirectoryHandle();
+      applyScannedFolder(folderName, entries, totalBytes, 'session', true);
+    },
+    [applyScannedFolder, showNotice]
+  );
+
+  // One-click reconnect / rescan for persisted FileSystemDirectoryHandle
+  const handleRescanOrReconnectFolder = useCallback(async () => {
+    const handle = dirHandleRef.current;
+    if (!handle) {
+      await handleSelectFolder();
+      return;
+    }
+    try {
+      const permApi = handle as unknown as {
+        requestPermission?: (opts: { mode: 'read' }) => Promise<PermissionState>;
+      };
+      if (permApi.requestPermission) {
+        const granted = await permApi.requestPermission({ mode: 'read' });
+        if (granted !== 'granted') {
+          showNotice('Folder permission was declined.');
+          return;
+        }
+      }
+      setIsScanningFolder(true);
+      const { entries, totalBytes } = await scanDirectoryHandle(handle);
+      applyScannedFolder(handle.name, entries, totalBytes, 'persistent', false);
+    } catch {
+      showNotice('Could not read the linked folder. Please select it again.');
+    } finally {
+      setIsScanningFolder(false);
+    }
+  }, [applyScannedFolder, handleSelectFolder, showNotice]);
+
+  const handleDisconnectFolder = useCallback(async () => {
+    folderSourcesRef.current.clear();
+    dirHandleRef.current = null;
+    await clearDirectoryHandle();
+    setLinkedFolder(null);
+    setTracks((prev) => {
+      const kept = prev.filter((t) => t.source !== 'folder');
+      if (kept.length > 0 && !kept.some((t) => t.id === currentTrackIdRef.current)) {
+        void loadAndOptionallyPlay(kept[0].id, false);
+      }
+      return kept;
+    });
+    showNotice('Disconnected music folder.');
+  }, [loadAndOptionallyPlay, showNotice]);
+
   const handleRemoveTrack = useCallback(
     async (trackId: string) => {
-      await deleteLocalTrack(trackId);
+      const target = tracksRef.current.find((t) => t.id === trackId);
+      if (target?.source === 'local') {
+        await deleteLocalTrack(trackId);
+      } else if (target?.source === 'folder') {
+        folderSourcesRef.current.delete(trackId);
+      }
       setTracks((prev) => {
         const next = prev.filter((t) => t.id !== trackId);
         if (currentTrackIdRef.current === trackId && next.length > 0) {
@@ -379,19 +534,10 @@ export default function App() {
         }
         return next;
       });
-      showNotice('Removed track from offline library.');
+      showNotice('Removed track from current queue.');
     },
     [loadAndOptionallyPlay, showNotice]
   );
-
-  const handleClearLocalTracks = useCallback(async () => {
-    await clearLocalTracks();
-    setTracks(BUILTIN_DEMO_TRACKS);
-    if (!currentTrackIdRef.current.startsWith('builtin-')) {
-      void loadAndOptionallyPlay(BUILTIN_DEMO_TRACKS[0].id, false);
-    }
-    showNotice('Cleared imported offline tracks.');
-  }, [loadAndOptionallyPlay, showNotice]);
 
   // Global keyboard shortcuts (ignored when typing in inputs)
   useEffect(() => {
@@ -442,7 +588,7 @@ export default function App() {
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDraggingFiles(false);
-    void handleFilesSelected(e.dataTransfer.files);
+    void handleFolderInputFiles(e.dataTransfer.files);
   };
 
   return (
@@ -453,15 +599,16 @@ export default function App() {
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
-      {/* Hidden native multi-file audio picker */}
+      {/* Hidden native folder picker fallback (webkitdirectory) */}
       <input
-        ref={fileInputRef}
+        ref={folderInputRef}
         type="file"
         accept="audio/*,.mp3,.wav,.flac,.ogg,.m4a,.aac,.opus,.webm"
         multiple
+        {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
         className="hidden"
         onChange={(e) => {
-          void handleFilesSelected(e.target.files);
+          handleFolderInputFiles(e.target.files);
           e.target.value = '';
         }}
       />
@@ -503,11 +650,11 @@ export default function App() {
 
         <button
           type="button"
-          onClick={() => fileInputRef.current?.click()}
+          onClick={() => void handleSelectFolder()}
           className="inline-flex items-center gap-2 px-3.5 py-1.5 text-xs font-semibold bg-cyan-400 text-[#07090E] hover:bg-cyan-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
-          <Upload className="w-3.5 h-3.5" />
-          Import Audio
+          <FolderOpen className="w-3.5 h-3.5" />
+          Select Folder
         </button>
       </header>
 
@@ -554,7 +701,9 @@ export default function App() {
             onTogglePlay={() => void handleTogglePlay()}
             onOpenMods={() => setActiveTab('mods')}
             onOpenEq={() => setActiveTab('eq')}
-            onImportFiles={() => fileInputRef.current?.click()}
+            onSelectFolder={() => void handleSelectFolder()}
+            linkedFolder={linkedFolder}
+            onReconnectFolder={() => void handleRescanOrReconnectFolder()}
           />
         )}
 
@@ -643,10 +792,13 @@ export default function App() {
             isPlaying={isPlaying}
             telemetry={telemetry}
             ecoMode={visualizer.ecoMode}
+            linkedFolder={linkedFolder}
+            isScanningFolder={isScanningFolder}
             onSelectTrack={handleSelectTrack}
-            onImportFiles={() => fileInputRef.current?.click()}
+            onSelectFolder={() => void handleSelectFolder()}
+            onRescanOrReconnectFolder={() => void handleRescanOrReconnectFolder()}
+            onDisconnectFolder={() => void handleDisconnectFolder()}
             onRemoveTrack={(id) => void handleRemoveTrack(id)}
-            onClearLocalTracks={() => void handleClearLocalTracks()}
             onToggleEcoMode={() =>
               setVisualizer((prev) => ({ ...prev, ecoMode: !prev.ecoMode }))
             }
@@ -678,9 +830,9 @@ export default function App() {
         {/* Drag-and-drop overlay */}
         {isDraggingFiles && (
           <div className="absolute inset-0 z-40 bg-[#07090E]/90 border-2 border-dashed border-cyan-400 flex flex-col items-center justify-center gap-3 pointer-events-none">
-            <Upload className="w-8 h-8 text-cyan-400" />
+            <FolderOpen className="w-8 h-8 text-cyan-400" />
             <div className="font-display text-xl font-semibold text-slate-100">
-              Drop audio files to add offline
+              Drop a music folder or audio files
             </div>
           </div>
         )}
