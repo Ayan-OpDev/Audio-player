@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildEntriesFromNativeTracks,
   getParentSubfolder,
   isSupportedAudioFile,
   scanFileListAsFolder,
@@ -74,3 +75,36 @@ test('scanFileListAsFolder handles loose dropped files without webkitRelativePat
   assert.equal(result.totalBytes, 1024);
   assert.equal(result.entries[0].track.formatLabel, 'WAV');
 });
+
+test('buildEntriesFromNativeTracks maps Android SAF tracks with streamUrl and sorts', () => {
+  const result = buildEntriesFromNativeTracks([
+    {
+      id: 'android:2',
+      name: 'Synth Wave - Midnight.mp3',
+      subfolder: 'Retro',
+      mimeType: 'audio/mpeg',
+      sizeBytes: 3000,
+      lastModified: 1700000000000,
+      streamUrl: '/__aether_audio__/2',
+    },
+    {
+      id: 'android:1',
+      name: 'Artist A - Dawn.flac',
+      subfolder: null,
+      mimeType: 'audio/flac',
+      sizeBytes: 7000,
+      lastModified: 1700000000000,
+      streamUrl: '/__aether_audio__/1',
+    },
+  ]);
+
+  assert.equal(result.entries.length, 2);
+  assert.equal(result.totalBytes, 10000);
+  assert.equal(result.entries[0].track.title, 'Dawn');
+  assert.equal(result.entries[0].track.subfolder, undefined);
+  assert.equal(result.entries[0].streamUrl, '/__aether_audio__/1');
+  assert.equal(result.entries[1].track.title, 'Midnight');
+  assert.equal(result.entries[1].track.subfolder, 'Retro');
+  assert.equal(result.entries[1].streamUrl, '/__aether_audio__/2');
+});
+

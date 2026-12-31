@@ -9,10 +9,17 @@ import { AetherAudioEngine } from './audio/audioEngine';
 import { synthesizeDemoTrackBlob } from './audio/demoSynth';
 import {
   ScannedFolderEntry,
+  buildEntriesFromNativeTracks,
   hasDirectoryPickerSupport,
   scanDirectoryHandle,
   scanFileListAsFolder,
 } from './audio/folderScanner';
+import {
+  clearSavedNativeFolder,
+  isNativeFolderAvailable,
+  loadSavedNativeFolder,
+  pickNativeFolder,
+} from './audio/nativeFolder';
 import {
   ALL_MODS_BY_ID,
   BUILTIN_DEMO_TRACKS,
@@ -180,14 +187,31 @@ export default function App() {
       setCurrentTime(0);
       setDuration(track.duration);
 
-      const blob = await resolveTrackBlob(track);
-      if (!blob) {
-        showNotice(`Audio data unavailable for "${track.title}".`);
-        return;
+      let realDuration = 0;
+      if (track.source === 'folder') {
+        const entry = folderSourcesRef.current.get(track.id);
+        if (entry?.streamUrl) {
+          loadedTrackIdRef.current = track.id;
+          realDuration = await engine.loadTrackUrl(entry.streamUrl, autoPlay);
+        } else {
+          const blob = await resolveTrackBlob(track);
+          if (!blob) {
+            showNotice(`Audio data unavailable for "${track.title}".`);
+            return;
+          }
+          loadedTrackIdRef.current = track.id;
+          realDuration = await engine.loadTrackBlob(blob, autoPlay);
+        }
+      } else {
+        const blob = await resolveTrackBlob(track);
+        if (!blob) {
+          showNotice(`Audio data unavailable for "${track.title}".`);
+          return;
+        }
+        loadedTrackIdRef.current = track.id;
+        realDuration = await engine.loadTrackBlob(blob, autoPlay);
       }
 
-      loadedTrackIdRef.current = track.id;
-      const realDuration = await engine.loadTrackBlob(blob, autoPlay);
       if (realDuration > 0) {
         setDuration(realDuration);
         if (Math.abs(track.duration - realDuration) > 1) {
@@ -263,6 +287,45 @@ export default function App() {
     // Load any legacy saved tracks and persisted music folder reference
     void (async () => {
       const savedLocal = await loadLocalTracks();
+
+      // Android native APK (Capacitor SAF plugin)
+      if (isNativeFolderAvailable()) {
+        try {
+          const savedNative = await loadSavedNativeFolder();
+          if (savedNative.exists && savedNative.tracks) {
+            const { entries, totalBytes } = buildEntriesFromNativeTracks(savedNative.tracks);
+            const map = new Map<string, ScannedFolderEntry>();
+            for (const entry of entries) map.set(entry.track.id, entry);
+            folderSourcesRef.current = map;
+            const folderTracks = entries.map((e) => e.track);
+            setTracks([...folderTracks, ...savedLocal, ...BUILTIN_DEMO_TRACKS]);
+            setLinkedFolder({
+              name: savedNative.folderName || 'Music Folder',
+              trackCount: folderTracks.length,
+              totalBytes: savedNative.totalBytes ?? totalBytes,
+              mode: 'persistent',
+              needsPermission: false,
+            });
+            return;
+          }
+          if (savedNative.needsPermission) {
+            setLinkedFolder({
+              name: savedNative.folderName || 'Music Folder',
+              trackCount: 0,
+              totalBytes: 0,
+              mode: 'persistent',
+              needsPermission: true,
+            });
+          }
+        } catch {
+          // Ignore native restore errors cleanly
+        }
+        if (savedLocal.length > 0) {
+          setTracks([...savedLocal, ...BUILTIN_DEMO_TRACKS]);
+        }
+        return;
+      }
+
       const savedHandle = await loadDirectoryHandle();
 
       if (savedHandle) {
@@ -432,9 +495,32 @@ export default function App() {
     [loadAndOptionallyPlay, showNotice]
   );
 
-  // Primary action: Select a music folder via File System Access API (persistent, zero-copy)
-  // Falls back gracefully to native <input webkitdirectory> on Safari/Firefox/WebViews/iframes.
+  // Primary action:
+  // 1. Android APK (Capacitor LocalFolder SAF plugin — persistent & zero-copy)
+  // 2. Desktop/Chrome File System Access API (persistent & zero-copy)
+  // 3. Fallback <input webkitdirectory> for Safari/Firefox/iframes
   const handleSelectFolder = useCallback(async () => {
+    if (isNativeFolderAvailable()) {
+      setIsScanningFolder(true);
+      try {
+        const res = await pickNativeFolder();
+        if (res.canceled) return;
+        const { entries, totalBytes } = buildEntriesFromNativeTracks(res.tracks ?? []);
+        applyScannedFolder(
+          res.folderName || 'Music Folder',
+          entries,
+          res.totalBytes ?? totalBytes,
+          'persistent',
+          true
+        );
+      } catch {
+        showNotice('Could not open the selected music folder on Android.');
+      } finally {
+        setIsScanningFolder(false);
+      }
+      return;
+    }
+
     if (hasDirectoryPickerSupport()) {
       try {
         const picker = (window as unknown as {
@@ -456,7 +542,7 @@ export default function App() {
       }
     }
     folderInputRef.current?.click();
-  }, [applyScannedFolder]);
+  }, [applyScannedFolder, showNotice]);
 
   // Fallback <input webkitdirectory> handler (also used for drag-and-drop)
   const handleFolderInputFiles = useCallback(
@@ -476,8 +562,31 @@ export default function App() {
     [applyScannedFolder, showNotice]
   );
 
-  // One-click reconnect / rescan for persisted FileSystemDirectoryHandle
+  // One-click reconnect / rescan for persisted folder handle (Android SAF or Chromium)
   const handleRescanOrReconnectFolder = useCallback(async () => {
+    if (isNativeFolderAvailable()) {
+      setIsScanningFolder(true);
+      try {
+        const saved = await loadSavedNativeFolder();
+        if (saved.exists && saved.tracks) {
+          const { entries, totalBytes } = buildEntriesFromNativeTracks(saved.tracks);
+          applyScannedFolder(
+            saved.folderName || 'Music Folder',
+            entries,
+            saved.totalBytes ?? totalBytes,
+            'persistent',
+            false
+          );
+          return;
+        }
+        // Permission revoked — re-open system folder picker
+        await handleSelectFolder();
+      } finally {
+        setIsScanningFolder(false);
+      }
+      return;
+    }
+
     const handle = dirHandleRef.current;
     if (!handle) {
       await handleSelectFolder();
@@ -507,6 +616,13 @@ export default function App() {
   const handleDisconnectFolder = useCallback(async () => {
     folderSourcesRef.current.clear();
     dirHandleRef.current = null;
+    if (isNativeFolderAvailable()) {
+      try {
+        await clearSavedNativeFolder();
+      } catch {
+        // ignore
+      }
+    }
     await clearDirectoryHandle();
     setLinkedFolder(null);
     setTracks((prev) => {

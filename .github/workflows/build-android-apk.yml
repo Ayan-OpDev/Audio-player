@@ -94,6 +94,13 @@ jobs:
             npx cap add android
           fi
 
+          # Install native Android folder picker plugin (SAF + Range streaming)
+          if [ -d "android-native" ]; then
+            mkdir -p android/app/src/main/java/com/aetheraudio/app
+            cp android-native/LocalFolderPlugin.java android/app/src/main/java/com/aetheraudio/app/LocalFolderPlugin.java
+            cp android-native/MainActivity.java android/app/src/main/java/com/aetheraudio/app/MainActivity.java
+          fi
+
           # Ensure AndroidManifest.xml allows reading local audio files/folders
           node -e '
             const fs = require("fs");

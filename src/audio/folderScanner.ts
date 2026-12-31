@@ -1,3 +1,4 @@
+import { NativeFolderTrackRaw } from './nativeFolder';
 import { extractTrackMetadataFromFilename } from './presets';
 import { AudioTrack } from './types';
 
@@ -26,6 +27,7 @@ export interface ScannedFolderEntry {
   track: AudioTrack;
   handle?: FileSystemFileHandle;
   file?: File;
+  streamUrl?: string;
 }
 
 /**
@@ -126,3 +128,41 @@ export function scanFileListAsFolder(fileList: FileList | File[]): {
   entries.sort((a, b) => a.track.title.localeCompare(b.track.title));
   return { folderName, entries, totalBytes };
 }
+
+/**
+ * Converts native Android Storage Access Framework track records into ScannedFolderEntry items.
+ * Zero-copy: keeps only lightweight metadata and same-origin streamUrl pointers.
+ */
+export function buildEntriesFromNativeTracks(rawTracks: NativeFolderTrackRaw[]): {
+  entries: ScannedFolderEntry[];
+  totalBytes: number;
+} {
+  const entries: ScannedFolderEntry[] = [];
+  let totalBytes = 0;
+
+  for (const item of rawTracks) {
+    if (!item || !item.name || !item.streamUrl) continue;
+    const meta = extractTrackMetadataFromFilename(item.name);
+    const size = Number.isFinite(item.sizeBytes) && item.sizeBytes > 0 ? item.sizeBytes : 0;
+    totalBytes += size;
+    entries.push({
+      streamUrl: item.streamUrl,
+      track: {
+        id: item.id,
+        title: meta.title,
+        artist: meta.artist,
+        duration: 0,
+        sizeBytes: size,
+        mimeType: item.mimeType || 'audio/mpeg',
+        source: 'folder',
+        addedAt: item.lastModified || Date.now(),
+        formatLabel: meta.formatLabel,
+        subfolder: item.subfolder || undefined,
+      },
+    });
+  }
+
+  entries.sort((a, b) => a.track.title.localeCompare(b.track.title));
+  return { entries, totalBytes };
+}
+

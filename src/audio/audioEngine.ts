@@ -99,6 +99,7 @@ export class AetherAudioEngine {
   // State
   private currentBlob: Blob | null = null;
   private currentObjectUrl: string | null = null;
+  private currentStreamUrl: string | null = null;
   private reversedBuffer: AudioBuffer | null = null;
   private reversedSource: AudioBufferSourceNode | null = null;
   private reversedOffsetSec = 0;
@@ -423,6 +424,7 @@ export class AetherAudioEngine {
       this.currentObjectUrl = null;
     }
 
+    this.currentStreamUrl = null;
     this.currentBlob = blob;
     this.currentObjectUrl = URL.createObjectURL(blob);
     this.audioEl.src = this.currentObjectUrl;
@@ -448,12 +450,55 @@ export class AetherAudioEngine {
     return duration;
   }
 
+  /**
+   * Streams audio directly from a same-origin URL (used by Android native SAF interceptor)
+   * without duplicating file bytes into JS RAM.
+   */
+  public async loadTrackUrl(url: string, autoPlay = false): Promise<number> {
+    this.stopReversedPlayback();
+    this.freeReversedBuffer();
+
+    if (this.currentObjectUrl) {
+      URL.revokeObjectURL(this.currentObjectUrl);
+      this.currentObjectUrl = null;
+    }
+
+    this.currentBlob = null;
+    this.currentStreamUrl = url;
+    this.audioEl.src = url;
+    this.audioEl.load();
+
+    const duration = await new Promise<number>((resolve) => {
+      const done = () => {
+        this.audioEl.removeEventListener('loadedmetadata', done);
+        this.audioEl.removeEventListener('error', done);
+        resolve(Number.isFinite(this.audioEl.duration) ? this.audioEl.duration : 0);
+      };
+      this.audioEl.addEventListener('loadedmetadata', done);
+      this.audioEl.addEventListener('error', done);
+      window.setTimeout(done, 2000);
+    });
+
+    this.applyPlaybackRateToElement();
+    this.emitTelemetry();
+
+    if (autoPlay) {
+      await this.play();
+    }
+    return duration;
+  }
+
   private async ensureReversedBuffer(): Promise<AudioBuffer | null> {
     if (this.reversedBuffer) return this.reversedBuffer;
-    if (!this.currentBlob) return null;
+    if (!this.currentBlob && !this.currentStreamUrl) return null;
     const ctx = this.ensureContext();
     try {
-      const arrayBuf = await this.currentBlob.arrayBuffer();
+      const arrayBuf = this.currentBlob
+        ? await this.currentBlob.arrayBuffer()
+        : await fetch(this.currentStreamUrl!).then((res) => {
+            if (!res.ok) throw new Error('Stream fetch failed');
+            return res.arrayBuffer();
+          });
       const decoded = await ctx.decodeAudioData(arrayBuf);
       // Reverse PCM samples in place (zero extra buffer copy!)
       for (let ch = 0; ch < decoded.numberOfChannels; ch++) {
@@ -537,7 +582,7 @@ export class AetherAudioEngine {
   }
 
   public async play(): Promise<void> {
-    if (!this.currentObjectUrl) return;
+    if (!this.currentObjectUrl && !this.currentStreamUrl) return;
     this.ensureContext();
 
     if (this.isReverseActive()) {
@@ -777,7 +822,7 @@ export class AetherAudioEngine {
     }
 
     // Handle entering/leaving Reverse mode cleanly
-    if (nowReverse && !wasReverse && this.currentBlob) {
+    if (nowReverse && !wasReverse && (this.currentBlob || this.currentStreamUrl)) {
       const wasPlaying = this.isPlayingState;
       this.reversedOffsetSec = 0;
       if (wasPlaying) {
@@ -846,7 +891,7 @@ export class AetherAudioEngine {
       sampleRate: this.ctx?.sampleRate ?? 44100,
       fftSize: this.ecoMode ? 512 : 1024,
       bufferMode: this.reversedBuffer ? 'Reversed PCM' : 'Streamed',
-      objectUrlsActive: this.currentObjectUrl ? 1 : 0,
+      objectUrlsActive: this.currentObjectUrl || this.currentStreamUrl ? 1 : 0,
       reversedBufferMB: Math.round((reversedBytes / (1024 * 1024)) * 10) / 10,
       jsHeapMB: perfMem ? Math.round((perfMem.usedJSHeapSize / (1024 * 1024)) * 10) / 10 : null,
     };
